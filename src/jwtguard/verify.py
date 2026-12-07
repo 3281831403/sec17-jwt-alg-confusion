@@ -1,8 +1,35 @@
 """Bearer token verification for an API gateway.
 
 Six ordered stages: policy, compact, header, signature, claims, result.
-The compact stage never trusts a segment it cannot decode; the signature
-stage never lets key material of one family stand in for another.
+
+The contract enforced here:
+
+* The policy is fully explicit and validated up front: an https issuer, a
+  non-empty audience, an algorithm set drawn only from HS256/HS512 with no
+  duplicates, and 1..4 key entries whose ``kid`` values are unique.  Oct
+  entries carry 32..64 lowercase hex characters; RSA entries carry only
+  ``n`` (lowercase hex) and ``e`` fixed at 65537.
+* A compact token is exactly three unpadded base64url segments, each
+  1..2048 characters over the base64url alphabet.  Padding or any other
+  character fails at the compact stage.
+* The header must carry ``alg`` and ``typ``; ``typ`` is exactly ``JWT``
+  (case-sensitive), ``alg`` is a case-sensitive member of the policy set,
+  and any ``crit`` extension is refused.  ``kid`` is mandatory and must
+  exactly match one unique policy entry: absence yields ``missing_kid``,
+  a present but unmatched identifier yields ``unknown_kid``.  There is
+  never a fallback to the first key.
+* Signature verification binds algorithm family to key family: only HS*
+  algorithms may consume oct material.  The modulus of an RSA entry is
+  never used as HMAC key material; a family mismatch terminates before any
+  digest comparison.
+* The claim set contains iss, aud, sub, iat, nbf, exp and jti.  ``iss``
+  matches exactly; ``aud`` is a string or a 1..4 string array and the
+  policy audience must be a member; ``exp - iat`` is positive and within
+  the policy ttl.  iat/nbf tolerate the configured leeway on the future
+  side; exp has no leeway and ``now >= exp`` is expired (equality counts).
+* Every failure stops at the stage that produced it and its result carries
+  no subject, scope or handle.  Successful results are deterministic and
+  the handle is derived solely from issuer, subject, jti and scope.
 """
 
 from __future__ import annotations
@@ -16,6 +43,9 @@ import re
 __all__ = (
     "ERROR",
     "STAGES",
+    "ALGS",
+    "DIGESTS",
+    "MAX_SEGMENT",
     "profile",
     "compile_verifier",
     "parse_token",
@@ -31,10 +61,12 @@ STAGES = ("policy", "compact", "header", "signature", "claims", "result")
 ALGS = ("HS256", "HS512")
 DIGESTS = {"HS256": hashlib.sha256, "HS512": hashlib.sha512}
 MAX_SEGMENT = 2048
-MAX_TOKEN = 4096
+MAX_TOKEN = 3 * MAX_SEGMENT + 2
 B64URL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
-KID = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+HEX_LOWER = "0123456789abcdef"
+KID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 CLAIM_KEYS = ("iss", "aud", "sub", "iat", "nbf", "exp", "jti")
+HEADER_KEYS = frozenset(("alg", "typ", "kid", "crit"))
 CARRY = ("issuer", "audience", "algs", "keys", "clock", "leeway", "ttl")
 
 
@@ -70,6 +102,14 @@ def _exact(value, keys):
     return value
 
 
+def _hex_secret(value, low, high):
+    """Validate a lowercase hexadecimal key/modulus string."""
+    text = _text(value, high, low)
+    if len(text) % 2 != 0 or any(char not in HEX_LOWER for char in text):
+        _fail()
+    return text
+
+
 def _skip(stage, reason, **extra):
     body = {
         "state": "skipped",
@@ -97,16 +137,23 @@ def _carry(verifier):
 
 
 def _decode(segment):
-    """Strict unpadded base64url decoding of one compact segment."""
+    """Strict decoding of one unpadded base64url compact segment.
+
+    Padding characters and any character outside the base64url alphabet
+    are rejected, as is an impossible unpadded length (mod 4 == 1).
+    """
     if not isinstance(segment, str) or not 1 <= len(segment) <= MAX_SEGMENT:
         _fail()
-    stripped = segment.rstrip("=")
-    for char in stripped:
+    for char in segment:
         if char not in B64URL:
             _fail()
-    padded = stripped + "=" * (-len(stripped) % 4)
+    if len(segment) % 4 == 1:
+        _fail()
+    padded = segment + "=" * (-len(segment) % 4)
     try:
-        return base64.urlsafe_b64decode(padded.encode("ascii"))
+        return base64.b64decode(
+            padded.encode("ascii"), altchars=b"-_", validate=True
+        )
     except (ValueError, TypeError):
         _fail()
 
@@ -132,48 +179,67 @@ def profile():
 
 
 def compile_verifier(document):
-    """Validate the verifier policy: issuer, audience, algorithms, key set."""
+    """Validate the verifier policy: issuer, audience, algorithms, key set.
+
+    Any contract violation raises ValueError; ``run_verify`` maps that to
+    a policy-stage rejection.  Kid values are unique across the whole
+    policy: a repeated kid rejects the entire policy.
+    """
     if not isinstance(document, dict) or set(document) != {"verifier"}:
         _fail()
     raw = _exact(
         document["verifier"],
         ("issuer", "audience", "algs", "keys", "clock", "leeway", "ttl"),
     )
+
     issuer = _text(raw["issuer"], 96)
-    if not issuer.startswith("https://"):
+    if not issuer.startswith("https://") or not issuer[len("https://"):].strip():
         _fail()
+
     audience = _text(raw["audience"], 64)
+
     algs = []
-    for item in _items(raw["algs"], 1, 2):
+    for item in _items(raw["algs"], 1, len(ALGS)):
         text = _text(item, 8)
+        # Case-sensitive whitelist with no duplicates.
         if text not in ALGS or text in algs:
             _fail()
         algs.append(text)
+
     keys = []
+    seen_kids = set()
     for item in _items(raw["keys"], 1, 4):
         if not isinstance(item, dict):
             _fail()
         kty = item.get("kty")
         if kty == "oct":
             entry = _exact(item, ("kid", "kty", "secret"))
-            secret = _text(entry["secret"], 64, 32)
-            if any(char not in "0123456789abcdef" for char in secret):
+            secret = _hex_secret(entry["secret"], 32, 64)
+            kid = _text(entry["kid"], 32)
+            if KID_PATTERN.match(kid) is None:
                 _fail()
-            keys.append({"kid": _text(entry["kid"], 32), "kty": "oct", "secret": secret})
+            keys.append({"kid": kid, "kty": "oct", "secret": secret})
         elif kty == "RSA":
             entry = _exact(item, ("kid", "kty", "n", "e"))
-            modulus = _text(entry["n"], 256, 32)
-            if any(char not in "0123456789abcdef" for char in modulus):
-                _fail()
+            modulus = _hex_secret(entry["n"], 32, 256)
             if _int(entry["e"], 3, 65537) != 65537:
                 _fail()
-            keys.append({"kid": _text(entry["kid"], 32), "kty": "RSA", "n": modulus})
+            kid = _text(entry["kid"], 32)
+            if KID_PATTERN.match(kid) is None:
+                _fail()
+            # e is fixed; it is retained for policy fidelity but the only
+            # permitted algorithms are HMAC, so no asymmetric operation ever
+            # runs with this entry.
+            keys.append({"kid": kid, "kty": "RSA", "n": modulus, "e": 65537})
         else:
             _fail()
-        if KID.match(keys[-1]["kid"]) is None:
+
+        # Kid uniqueness is a policy-wide invariant, independent of key
+        # family or material.  A duplicate rejects the whole policy.
+        if kid in seen_kids:
             _fail()
-        if any(keys[-1]["kid"] == seen["kid"] and keys[-1].get("secret") == seen.get("secret") for seen in keys[:-1]):
-            _fail()
+        seen_kids.add(kid)
+
     clock = _int(raw["clock"], 0, 4102444800)
     leeway = _int(raw["leeway"], 0, 60)
     ttl = _int(raw["ttl"], 60, 3600)
@@ -195,8 +261,9 @@ def parse_token(verifier, token):
     """Split the compact form and decode the header and the claim set."""
     if verifier.get("state") != "ready":
         return verifier
-    text = _text(token, MAX_TOKEN)
-    parts = text.split(".")
+    if not isinstance(token, str) or not 1 <= len(token) <= MAX_TOKEN:
+        _fail()
+    parts = token.split(".")
     if len(parts) != 3:
         _fail()
     header = _json(parts[0])
@@ -222,27 +289,43 @@ def check_header(compact):
     if compact.get("state") != "compact":
         return compact
     header = compact["header"]
-    if not {"alg", "typ"} <= set(header) or set(header) - {"alg", "typ", "kid", "crit"}:
+
+    # Structural shape: alg and typ are mandatory and no header fields
+    # beyond alg/typ/kid/crit are tolerated.
+    if not isinstance(header, dict):
         _fail()
+    if not {"alg", "typ"} <= set(header) or set(header) - HEADER_KEYS:
+        _fail()
+
     alg = _text(header["alg"], 8)
-    if alg.lower() not in [item.lower() for item in compact["algs"]]:
+    # Case-sensitive policy membership: "hs256" is not "HS256".
+    if alg not in compact["algs"]:
         return _skip("header", "alg_not_allowed")
-    if header["typ"].upper() != "JWT":
+
+    # typ must be the exact two-case string "JWT", character for character.
+    if not isinstance(header["typ"], str) or header["typ"] != "JWT":
         _fail()
+
+    # Any critical extension we do not understand refuses the token.
     if "crit" in header:
         return _skip("header", "unsupported_crit")
-    kid = header.get("kid")
-    if kid is None:
-        kid = compact["keys"][0]["kid"]
-    if not isinstance(kid, str) or KID.match(kid) is None:
-        _fail()
+
+    # kid is mandatory; a missing or null kid is a distinct failure from a
+    # kid that simply does not identify a policy entry.
+    if "kid" not in header or header["kid"] is None:
+        return _skip("header", "missing_kid")
+    kid = header["kid"]
+
+    # Exact match against the unique policy kids.  There is deliberately no
+    # fallback to the first key: an unmatched kid is rejected.
     key = None
     for candidate in compact["keys"]:
         if candidate["kid"] == kid:
             key = candidate
             break
     if key is None:
-        key = compact["keys"][0]
+        return _skip("header", "unknown_kid")
+
     state = dict(compact)
     state.update(
         {
@@ -257,28 +340,31 @@ def check_header(compact):
     return state
 
 
-def _material(key):
-    """HMAC key material. Asymmetric entries never yield HMAC material."""
-    if key["kty"] != "oct":
-        return key["n"].encode("ascii")
-    return bytes.fromhex(key["secret"])
-
-
 def verify_signature(keyed):
-    """Verify the signature with the algorithm and the key family bound."""
+    """Verify the signature with algorithm family bound to key family."""
     if keyed.get("state") != "keyed":
         return keyed
-    if not keyed["signature"]:
+    if not keyed.get("signature"):
         return _skip("signature", "missing_signature")
-    try:
-        material = _material(keyed["key"])
-    except (ValueError, TypeError):
+
+    alg = keyed["alg"]
+    key = keyed["key"]
+
+    # Family binding, enforced before any digest work: the only permitted
+    # algorithms are HS*, which are HMAC and therefore require oct key
+    # material.  An RSA entry (or any non-oct entry) can never back an
+    # HMAC, and its modulus bytes are never used as the HMAC key.  This
+    # terminates here, prior to any signature comparison.
+    if key.get("kty") != "oct" or alg not in DIGESTS:
         return _skip("signature", "alg_key_mismatch")
+
+    material = bytes.fromhex(key["secret"])
     expected = hmac.new(
-        material, keyed["signing_input"].encode("ascii"), DIGESTS[keyed["alg"]]
+        material, keyed["signing_input"].encode("ascii"), DIGESTS[alg]
     ).digest()
     if not hmac.compare_digest(expected, keyed["signature"]):
         return _skip("signature", "bad_signature")
+
     state = dict(keyed)
     state.update(
         {
@@ -295,46 +381,71 @@ def check_claims(signed):
     if signed.get("state") != "signed":
         return signed
     claims = signed["claims"]
-    if not set(CLAIM_KEYS) <= set(claims):
+
+    if not isinstance(claims, dict) or not set(CLAIM_KEYS) <= set(claims):
         _fail()
     if set(claims) - set(CLAIM_KEYS) - {"scope"}:
         _fail()
+
+    # Issuer must be exactly the policy issuer.
     if claims["iss"] != signed["issuer"]:
         return _skip("claims", "bad_issuer")
+
+    # Audience is either one exact string or an array of 1..4 strings; in
+    # both cases the policy audience must be a member (array membership is
+    # actually evaluated, unlike the vulnerable implementation).
     aud = claims["aud"]
     if isinstance(aud, str):
-        audiences = [aud]
-    elif isinstance(aud, list) and 1 <= len(aud) <= 4 and all(isinstance(x, str) for x in aud):
-        audiences = aud
+        if aud != signed["audience"]:
+            return _skip("claims", "bad_audience")
+    elif (
+        isinstance(aud, list)
+        and 1 <= len(aud) <= 4
+        and all(isinstance(item, str) for item in aud)
+    ):
+        if signed["audience"] not in aud:
+            return _skip("claims", "bad_audience")
     else:
         _fail()
-    if isinstance(aud, str) and aud != signed["audience"]:
-        return _skip("claims", "bad_audience")
+
     sub = _text(claims["sub"], 64)
+
     now = signed["clock"]
     leeway = signed["leeway"]
+    ttl = signed["ttl"]
     iat = _int(claims["iat"], 0, 4102444800)
     nbf = _int(claims["nbf"], 0, 4102444800)
     exp = _int(claims["exp"], 0, 4102444800)
-    if exp <= iat or exp - iat > signed["ttl"]:
+
+    # Lifetime must be positive and within the policy ttl; equality with
+    # ttl is allowed ("不得超过").
+    lifetime = exp - iat
+    if lifetime <= 0 or lifetime > ttl:
         return _skip("claims", "bad_lifetime")
+
+    # iat/nbf tolerate leeway clock skew only on the future side.
     if iat > now + leeway or nbf > now + leeway:
         return _skip("claims", "not_yet_valid")
-    moment = now - leeway
-    if moment > exp:
+
+    # exp receives no leeway at all: at now == exp the token is already
+    # expired, and anything greater is expired as well.
+    if now >= exp:
         return _skip("claims", "expired")
+
     jti = claims["jti"]
     if not isinstance(jti, str) or len(jti) < 8 or len(jti) > 64:
         _fail()
-    if any(char not in "0123456789abcdef" for char in jti):
+    if any(char not in HEX_LOWER for char in jti):
         _fail()
+
     scope = []
     if "scope" in claims:
-        raw = _text(claims["scope"], 128, 1)
-        for item in raw.split(" "):
+        raw_scope = _text(claims["scope"], 128, 1)
+        for item in raw_scope.split(" "):
             if not item or len(item) > 32:
                 _fail()
             scope.append(item)
+
     state = dict(signed)
     state.update(
         {
@@ -351,12 +462,21 @@ def check_claims(signed):
 
 
 def finish(claimed):
-    """Derive a stable handle for the accepted claim set."""
+    """Derive a stable handle for the accepted claim set.
+
+    The handle depends only on issuer, subject, jti and scope; any change
+    to scope changes the handle, and repeated verification of the same
+    token yields the identical result.
+    """
     if claimed.get("state") != "claimed":
         return claimed
     material = json.dumps(
-        {"iss": claimed["issuer"], "sub": claimed["subject"], "jti": claimed["jti"],
-         "scope": claimed["scope"]},
+        {
+            "iss": claimed["issuer"],
+            "sub": claimed["subject"],
+            "jti": claimed["jti"],
+            "scope": claimed["scope"],
+        },
         sort_keys=True,
         separators=(",", ":"),
     )
